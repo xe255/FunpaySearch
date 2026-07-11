@@ -39,6 +39,29 @@ export function applyFilters(listings: Listing[], config: ScanConfig): Listing[]
   })
 }
 
+type ApiResponse = Record<string, unknown>
+
+async function decodeApiResponse(response: Response): Promise<ApiResponse> {
+  const text = await response.text()
+  if (text.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(text)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as ApiResponse
+      }
+    } catch {
+      // Infrastructure errors may be plain text or HTML rather than JSON.
+    }
+  }
+
+  const statusMessage =
+    response.status === 504
+      ? 'The scan exceeded the server time limit. Try again; cached pages will make the next scan faster.'
+      : `Request failed with status ${response.status}${response.statusText ? ` ${response.statusText}` : ''}`
+
+  return { error: statusMessage }
+}
+
 function playAlertSound() {
   try {
     const AudioCtx =
@@ -94,17 +117,23 @@ export function useSniper(config: ScanConfig) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ urls: offerUrls, cookie: configRef.current.cookie }),
       })
-      if (!res.ok) return
-      const data = await res.json()
+      const data = await decodeApiResponse(res)
+      if (!res.ok || !Array.isArray(data.results)) return
       const deadUrls = new Set(
         (data.results as { url: string; alive: boolean | null }[])
-          .filter((r) => r.alive === false)
-          .map((r) => r.url),
+          .filter((result) => result.alive === false)
+          .map((result) => result.url),
       )
       setListings((current) =>
         current.map((l) => (deadUrls.has(l.url) ? { ...l, dead: true } : l)),
       )
-      setVerifiedInfo({ checked: data.confirmed ?? data.checked ?? offerUrls.length, dead: deadUrls.size })
+      const checked =
+        typeof data.confirmed === 'number'
+          ? data.confirmed
+          : typeof data.checked === 'number'
+            ? data.checked
+            : offerUrls.length
+      setVerifiedInfo({ checked, dead: deadUrls.size })
     } catch {
       // Verification is best-effort — never break the scan flow
     } finally {
@@ -142,13 +171,21 @@ export function useSniper(config: ScanConfig) {
         body: JSON.stringify(payload),
       })
 
-      const data = await res.json()
+      const data = await decodeApiResponse(res)
 
       if (!res.ok) {
-        throw new Error(data.error || `Request failed with status ${res.status}`)
+        throw new Error(
+          typeof data.error === 'string'
+            ? data.error
+            : `Request failed with status ${res.status}`,
+        )
+      }
+      if (!Array.isArray(data.listings)) {
+        throw new Error('The server returned an invalid scrape response. Please try again.')
       }
 
-      let filtered = applyFilters(data.listings as Listing[], cfg)
+      const responseListings = data.listings as Listing[]
+      let filtered = applyFilters(responseListings, cfg)
 
       // Strict match: game categories on FunPay are full of spam/cross-posted
       // listings (generic guides, unrelated services) that never mention the
@@ -177,7 +214,7 @@ export function useSniper(config: ScanConfig) {
       previousIdsRef.current = currentIds
 
       setListings(filtered)
-      setLastScannedAt(data.scannedAt)
+      setLastScannedAt(typeof data.scannedAt === 'string' ? data.scannedAt : new Date().toISOString())
       setScanCount((c) => c + 1)
       setVerifiedInfo(null)
 
@@ -186,17 +223,25 @@ export function useSniper(config: ScanConfig) {
       if (filtered.length > 0) {
         void verifyListings(filtered)
       }
-      setMatchedGames(Array.isArray(data.matchedGames) ? data.matchedGames : [])
-      setSuggestions(Array.isArray(data.suggestions) ? data.suggestions : [])
+      setMatchedGames(
+        Array.isArray(data.matchedGames)
+          ? data.matchedGames.filter((game): game is string => typeof game === 'string')
+          : [],
+      )
+      setSuggestions(
+        Array.isArray(data.suggestions)
+          ? data.suggestions.filter((suggestion): suggestion is string => typeof suggestion === 'string')
+          : [],
+      )
 
       // Explain empty results instead of showing a silent 0
-      if (data.notice) {
+      if (typeof data.notice === 'string') {
         setNotice(data.notice)
-      } else if (filtered.length === 0 && (data.listings as Listing[]).length > 0) {
+      } else if (filtered.length === 0 && responseListings.length > 0) {
         setNotice(
           strictHidden > 0
-            ? `Found ${(data.listings as Listing[]).length} listings in the matched categories, but none mention "${cfg.query.trim()}". Turn off Strict match to see all category listings.`
-            : `Found ${(data.listings as Listing[]).length} listings, but your price/keyword filters excluded all of them. Loosen the filters and scan again.`,
+            ? `Found ${responseListings.length} listings in the matched categories, but none mention "${cfg.query.trim()}". Turn off Strict match to see all category listings.`
+            : `Found ${responseListings.length} listings, but your price/keyword filters excluded all of them. Loosen the filters and scan again.`,
         )
       } else if (strictHidden > 0) {
         setNotice(

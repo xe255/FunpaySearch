@@ -16,6 +16,10 @@ const MAX_DEEP_PAGES = 40
 const DEEP_CONCURRENCY = 2
 const DEEP_STAGGER_MS = 350
 const PAGE_CACHE_TTL_MS = 10 * 60 * 1000
+const ROUTE_BUDGET_MS = 50_000
+const UPSTREAM_TIMEOUT_MS = 8_000
+const RETRY_BACKOFF_MS = 2_500
+const MIN_RETRY_BUDGET_MS = RETRY_BACKOFF_MS + 1_000
 
 function parsePrice(raw: string): number {
   // Strip everything except digits, dots, and commas, then normalize
@@ -110,11 +114,17 @@ function extractListings(html: string, pageUrl: string, source?: string): Listin
   return listings
 }
 
-async function fetchPage(url: string, cookie?: string): Promise<string> {
+async function fetchPage(url: string, cookie?: string, deadline = Number.POSITIVE_INFINITY): Promise<string> {
+  const remainingMs = deadline - Date.now()
+  if (remainingMs <= 0) {
+    throw new Error('Scrape time budget exhausted')
+  }
+
   const response = await fetch(url, {
     headers: buildHeaders(cookie),
     cache: 'no-store',
     redirect: 'follow',
+    signal: AbortSignal.timeout(Math.max(1, Math.min(UPSTREAM_TIMEOUT_MS, remainingMs))),
   })
   if (!response.ok) {
     throw new Error(
@@ -142,12 +152,12 @@ interface GameEntry {
 
 let gameIndexCache: { games: GameEntry[]; fetchedAt: number } | null = null
 
-async function getGameIndex(cookie?: string): Promise<GameEntry[]> {
+async function getGameIndex(cookie?: string, deadline = Number.POSITIVE_INFINITY): Promise<GameEntry[]> {
   if (gameIndexCache && Date.now() - gameIndexCache.fetchedAt < INDEX_TTL_MS) {
     return gameIndexCache.games
   }
 
-  const html = await fetchPage(`${FUNPAY_ORIGIN}/en/`, cookie)
+  const html = await fetchPage(`${FUNPAY_ORIGIN}/en/`, cookie, deadline)
   const $ = cheerio.load(html)
   // FunPay lists the same game multiple times (region/platform variants),
   // so merge entries by name and dedupe categories by URL.
@@ -312,15 +322,23 @@ async function scrapePages(
   pages: ScanPage[],
   cookie: string | undefined,
   concurrency: number,
-  options?: { staggerMs?: number; useCache?: boolean },
-): Promise<{ listings: Listing[]; failures: number }> {
+  options?: { staggerMs?: number; useCache?: boolean; deadline?: number },
+): Promise<{ listings: Listing[]; failures: number; pagesScanned: number; deadlineReached: boolean }> {
   const staggerMs = options?.staggerMs ?? 0
   const useCache = options?.useCache ?? false
-  const results: PromiseSettledResult<Listing[]>[] = new Array(pages.length)
+  const deadline = options?.deadline ?? Number.POSITIVE_INFINITY
+  const results: Array<PromiseSettledResult<Listing[]> | undefined> = new Array(pages.length)
   let cursor = 0
+  let deadlineReached = false
+
   await Promise.all(
     Array.from({ length: Math.min(concurrency, pages.length) }, async () => {
       while (cursor < pages.length) {
+        if (Date.now() >= deadline) {
+          deadlineReached = true
+          break
+        }
+
         const index = cursor++
         const page = pages[index]
 
@@ -338,22 +356,25 @@ async function scrapePages(
         try {
           let html: string
           try {
-            html = await fetchPage(page.url, cookie)
-          } catch {
-            // Back off hard — FunPay 429s bursts
-            await new Promise((r) => setTimeout(r, 2500))
-            html = await fetchPage(page.url, cookie)
+            html = await fetchPage(page.url, cookie, deadline)
+          } catch (error) {
+            const remainingMs = deadline - Date.now()
+            if (remainingMs < MIN_RETRY_BUDGET_MS) throw error
+            await new Promise((resolve) => setTimeout(resolve, RETRY_BACKOFF_MS))
+            html = await fetchPage(page.url, cookie, deadline)
           }
           const listings = extractListings(html, page.url, page.source)
           if (useCache) {
             pageCache.set(page.url, { listings, fetchedAt: Date.now() })
           }
           results[index] = { status: 'fulfilled', value: listings }
-        } catch (err) {
-          results[index] = { status: 'rejected', reason: err }
+        } catch (error) {
+          results[index] = { status: 'rejected', reason: error }
         }
-        if (staggerMs > 0) {
-          await new Promise((r) => setTimeout(r, staggerMs))
+
+        const remainingMs = deadline - Date.now()
+        if (staggerMs > 0 && remainingMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, Math.min(staggerMs, remainingMs)))
         }
       }
     }),
@@ -362,7 +383,10 @@ async function scrapePages(
   const listings: Listing[] = []
   const seen = new Set<string>()
   let failures = 0
+  let pagesScanned = 0
   for (const result of results) {
+    if (!result) continue
+    pagesScanned++
     if (result.status === 'fulfilled') {
       for (const item of result.value) {
         const key = `${item.source}:${item.id}`
@@ -375,7 +399,13 @@ async function scrapePages(
       failures++
     }
   }
-  return { listings, failures }
+
+  return {
+    listings,
+    failures,
+    pagesScanned,
+    deadlineReached: deadlineReached || pagesScanned < pages.length,
+  }
 }
 
 // Build the page list for a deep listing-title scan. Apps/software on FunPay
@@ -424,6 +454,8 @@ function buildDeepScanPages(games: GameEntry[]): ScanPage[] {
 // ---------- Route handler ----------
 
 export async function POST(request: Request) {
+  const deadline = Date.now() + ROUTE_BUDGET_MS
+
   try {
     const body = await request.json()
     const { url, query, categoryFilter, cookie } = body as {
@@ -435,7 +467,7 @@ export async function POST(request: Request) {
 
     // ----- Global search mode -----
     if (query && typeof query === 'string' && query.trim().length > 0) {
-      const games = await getGameIndex(cookie)
+      const games = await getGameIndex(cookie, deadline)
       if (games.length === 0) {
         return NextResponse.json(
           { error: 'Could not load the FunPay game index. Try again or add a session cookie.' },
@@ -449,13 +481,19 @@ export async function POST(request: Request) {
         // titles across app/software categories instead.
         const q = query.trim().toLowerCase()
         const deepPages = buildDeepScanPages(games)
-        const { listings: allListings, failures } = await scrapePages(
-          deepPages,
-          cookie,
-          DEEP_CONCURRENCY,
-          { staggerMs: DEEP_STAGGER_MS, useCache: true },
-        )
+        const {
+          listings: allListings,
+          pagesScanned,
+          deadlineReached,
+        } = await scrapePages(deepPages, cookie, DEEP_CONCURRENCY, {
+          staggerMs: DEEP_STAGGER_MS,
+          useCache: true,
+          deadline,
+        })
         const hits = allListings.filter((l) => titleMatches(l.title, q))
+        const partialSuffix = deadlineReached
+          ? ` The scan reached its safe time limit after ${pagesScanned} of ${deepPages.length} categories; run it again to reuse cached pages and continue coverage.`
+          : ''
 
         if (hits.length > 0) {
           const sources = Array.from(new Set(hits.map((l) => l.source).filter(Boolean))) as string[]
@@ -464,8 +502,9 @@ export async function POST(request: Request) {
             scannedAt: new Date().toISOString(),
             total: hits.length,
             matchedGames: sources,
-            pagesScanned: deepPages.length - failures,
-            notice: `"${query.trim()}" is not a game on FunPay — found ${hits.length} listing(s) mentioning it via deep scan of ${deepPages.length - failures} app/software categories.`,
+            pagesScanned,
+            partial: deadlineReached,
+            notice: `"${query.trim()}" is not a game on FunPay — found ${hits.length} listing(s) mentioning it via a deep scan of ${pagesScanned} app/software categories.${partialSuffix}`,
           })
         }
 
@@ -474,9 +513,10 @@ export async function POST(request: Request) {
           scannedAt: new Date().toISOString(),
           total: 0,
           matchedGames: [],
-          pagesScanned: deepPages.length - failures,
+          pagesScanned,
+          partial: deadlineReached,
           suggestions: suggestGames(games, query),
-          notice: `No game matched "${query.trim()}" (${games.length} games in catalog) and a deep scan of ${deepPages.length - failures} app/software categories found no listings mentioning it.`,
+          notice: `No game matched "${query.trim()}" (${games.length} games in catalog), and a deep scan of ${pagesScanned} app/software categories found no listings mentioning it.${partialSuffix}`,
         })
       }
 
@@ -493,7 +533,12 @@ export async function POST(request: Request) {
       }
 
       // Fetch with limited concurrency + one retry to avoid FunPay rate limits
-      const { listings, failures } = await scrapePages(pages, cookie, 3)
+      const { listings, failures, pagesScanned, deadlineReached } = await scrapePages(
+        pages,
+        cookie,
+        3,
+        { deadline },
+      )
 
       if (listings.length === 0 && failures === pages.length && pages.length > 0) {
         return NextResponse.json(
@@ -507,7 +552,11 @@ export async function POST(request: Request) {
         scannedAt: new Date().toISOString(),
         total: listings.length,
         matchedGames: matched.map((g) => g.name),
-        pagesScanned: pages.length - failures,
+        pagesScanned,
+        partial: deadlineReached,
+        notice: deadlineReached
+          ? `The scan reached its safe time limit after ${pagesScanned} of ${pages.length} categories. Run it again to retry the remaining categories.`
+          : undefined,
       })
     }
 
@@ -527,7 +576,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Only http/https URLs are supported' }, { status: 400 })
     }
 
-    const html = await fetchPage(url, cookie)
+    const html = await fetchPage(url, cookie, deadline)
     const listings = extractListings(html, url)
 
     return NextResponse.json({
